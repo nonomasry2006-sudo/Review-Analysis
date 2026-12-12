@@ -2,15 +2,6 @@
 
 Combines the pandas notebook and the PySpark notebook into one app.
 
-Run locally (put your CSV in the same folder):
-    pip install streamlit pandas numpy scipy scikit-learn lightgbm matplotlib seaborn joblib
-    streamlit run app.py
-
-Run in Google Colab:
-    !pip install -q streamlit lightgbm
-    !streamlit run app.py --server.headless true &> streamlit.log &
-    from google.colab.output import eval_js
-    print(eval_js("google.colab.kernel.proxyPort(8501)"))
 """
 
 import csv
@@ -76,18 +67,25 @@ def read_tolerant(handle):
     return pd.DataFrame(rows, columns=headers).replace("", np.nan)
 
 
-@st.cache_resource(show_spinner="Loading CSV...", max_entries=2)
+NEEDED_COLS = {c for names in COLUMN_ALIASES.values() for c in names}
+
+@st.cache_resource(show_spinner="Loading CSV...", max_entries=1)
 def load_csv(source_key, _source):
     try:
-        return pd.read_csv(_source, low_memory=False), False
+        df = pd.read_csv(
+            _source,
+            usecols=lambda c: c in NEEDED_COLS,
+            nrows=60000,
+            low_memory=False,
+        )
+        return df, False
     except (pd.errors.ParserError, UnicodeDecodeError):
         if isinstance(_source, (str, Path)):
             with open(_source, encoding="utf-8", errors="replace", newline="") as f:
-                return read_tolerant(f), True
+                return read_tolerant(f).iloc[:60000], True
         _source.seek(0)
         text = _source.getvalue().decode("utf-8", errors="replace")
-        return read_tolerant(io.StringIO(text)), True
-
+        return read_tolerant(io.StringIO(text)).iloc[:60000], True
 
 def find_columns(df):
     return {role: next((c for c in names if c in df.columns), None)
