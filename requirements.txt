@@ -7,3 +7,4 @@ lightgbm==4.7.0
 matplotlib==3.11.2
 seaborn==0.13.2
 joblib==1.6.0
+pyspark
