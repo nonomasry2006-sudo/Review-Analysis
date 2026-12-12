@@ -629,7 +629,6 @@ def load_csv_spark(source_key, _source):
 @st.cache_data(show_spinner="[PySpark] Profiling Spark DataFrame...", max_entries=1)
 def profile_spark(source_key, _sdf):
     total = _sdf.count()
-    # Missing values
     exprs = [F.sum(F.col(c).isNull().cast("int")).alias(c) for c in _sdf.columns]
     counts = _sdf.agg(*exprs).first().asDict()
     miss_rows = [
@@ -652,16 +651,18 @@ def profile_spark(source_key, _sdf):
     length_pd = length_sdf.toPandas()
     length_stats = length_pd.describe(percentiles=[0.25, 0.5, 0.75, 0.9, 0.95, 0.99]).round(1)
 
-    # Numeric summary via Spark summary()
     cols = find_columns_from_list(_sdf.columns)
     num_cols = [cols["rating"]] if cols["rating"] else []
     if num_cols:
         num_sdf = _sdf.select(F.col(num_cols[0]).cast("double").alias(num_cols[0]))
-        numeric_pd = num_sdf.summary("count", "mean", "stddev", "min", "25%", "50%", "75%", "max").toPandas().set_index("summary")
+        numeric_pd = (
+            num_sdf.summary("count", "mean", "stddev", "min", "25%", "50%", "75%", "max")
+            .toPandas()
+            .set_index("summary")
+        )
     else:
         numeric_pd = pd.DataFrame()
 
-    # Text summary via Spark aggregations
     text_rows = []
     for c in _sdf.columns:
         if c == cols["rating"]:
@@ -690,12 +691,12 @@ def clean_reviews_spark(source_key, _sdf):
     steps = [("Raw rows (capped)", raw_count)]
 
     cleaned = _sdf.dropna(subset=[cols["text"]])
-    cleaned = cleaned.withColumn(cols["text"], strip_(F.col(cols["text"]).cast("string")))
+    cleaned = cleaned.withColumn(cols["text"], strip_sp(F.col(cols["text"]).cast("string")))
     cleaned = cleaned.filter(F.col(cols["text"]) != "")
 
     if cols["title"]:
-        title = strip_(F.coalesce(F.col(cols["title"]).cast("string"), F.lit("")))
-        cleaned = cleaned.withColumn("full_review_text", strip_(F.concat(title, F.lit(" "), F.col(cols["text"]))))
+        title = strip_sp(F.coalesce(F.col(cols["title"]).cast("string"), F.lit("")))
+        cleaned = cleaned.withColumn("full_review_text", strip_sp(F.concat(title, F.lit(" "), F.col(cols["text"]))))
     else:
         cleaned = cleaned.withColumn("full_review_text", F.col(cols["text"]))
 
@@ -725,11 +726,11 @@ def clean_reviews_spark(source_key, _sdf):
     # Light + TF-IDF text cleaning using native Spark regex
     t = F.regexp_replace(full, r"<[^>]+>", " ")
     t = F.regexp_replace(t, r"(?U)http\S+|www\.\S+", " ")
-    t = strip_(F.regexp_replace(t, r"(?U)\s+", " "))
+    t = strip_sp(F.regexp_replace(t, r"(?U)\s+", " "))
     d = F.lower(t)
     d = F.regexp_replace(d, "[\u2018\u2019]", "'")
     d = F.regexp_replace(d, r"(?U)[^a-z0-9\s']", " ")
-    d = strip_(F.regexp_replace(d, r"(?U)\s+", " "))
+    d = strip_sp(F.regexp_replace(d, r"(?U)\s+", " "))
     cleaned = cleaned.withColumn("text_tfidf", d).filter(F.col("text_tfidf") != "")
 
     # Rating & 3-class sentiment
@@ -745,7 +746,7 @@ def clean_reviews_spark(source_key, _sdf):
     if cols["fake"]:
         fake_ones = ["cg", "fake", "spam", "1", "1.0", "true", "yes"]
         fake_zeros = ["or", "real", "genuine", "0", "0.0", "false", "no"]
-        f = F.lower(strip_(F.col(cols["fake"]).cast("string")))
+        f = F.lower(strip_sp(F.col(cols["fake"]).cast("string")))
         cleaned = cleaned.withColumn(
             "is_fake", F.when(f.isin(fake_ones), 1).when(f.isin(fake_zeros), 0)
         ).dropna(subset=["is_fake"])
@@ -1417,8 +1418,10 @@ def main():
             right.dataframe(report_frame(y, pred, SENTIMENT_NAMES))
 
     with tabs[4]:
-        has_fake_col = ("is_fake" in data_pd and data_pd["is_fake"].nunique() >= 2) if engine == "pandas" else (
-            "is_fake" in data_sdf.columns and data_sdf.select("is_fake").distinct().count() >= 2
+        has_fake_col = (
+            ("is_fake" in data_pd and data_pd["is_fake"].nunique() >= 2)
+            if engine == "pandas"
+            else ("is_fake" in data_sdf.columns and data_sdf.select("is_fake").distinct().count() >= 2)
         )
         if not has_fake_col:
             st.info("This file has no usable fake / real label.")
@@ -1509,7 +1512,9 @@ def main():
                                 if k == "lr"
                                 else tree_view_spark(feat_sdf, fake["stages"], len(ALL_FEATURES))
                             )
-                            prob1 = fake["models"][k].transform(df_in).select(vector_to_array("probability")).first()[0][1]
+                            prob1 = (
+                                fake["models"][k].transform(df_in).select(vector_to_array("probability")).first()[0][1]
+                            )
                             risk += w * float(prob1)
                         flag = "Flagged as likely fake" if risk >= fake["threshold"] else "Not flagged"
                         st.subheader(f"Fake-risk score: {risk:.2f} ({flag})")
