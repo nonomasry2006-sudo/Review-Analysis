@@ -1,1 +1,2 @@
 libgomp1
+default-jre-headless
