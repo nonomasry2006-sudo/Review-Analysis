@@ -215,6 +215,28 @@ def binary_scores(y, p, threshold=0.5):
     }
 
 
+def build_diverse_sample_pool(df_pool, per_bucket=60):
+    """Build a balanced pool across sentiment and authenticity buckets so good & bad reviews both appear."""
+    if df_pool.empty:
+        return df_pool
+    out = df_pool.copy()
+    out["Sentiment"] = out["sentiment"].map(dict(enumerate(SENTIMENT_NAMES)))
+    if "is_fake" in out.columns:
+        out["Authenticity"] = out["is_fake"].map(dict(enumerate(FAKE_NAMES)))
+        group_cols = ["Sentiment", "Authenticity"]
+    else:
+        group_cols = ["Sentiment"]
+
+    rng = np.random.default_rng(RANDOM_STATE)
+    chunks = []
+    for _, grp in out.groupby(group_cols, sort=True):
+        take = min(len(grp), per_bucket)
+        idx = rng.choice(grp.index.to_numpy(), size=take, replace=False)
+        chunks.append(grp.loc[idx])
+    combined = pd.concat(chunks).sample(frac=1.0, random_state=RANDOM_STATE).reset_index(drop=True)
+    return combined
+
+
 # ==============================================================================
 # 1. PANDAS + SCIKIT-LEARN ENGINE
 # ==============================================================================
@@ -309,6 +331,14 @@ def clean_reviews_pd(source_key, _df):
 
     out["sentiment"] = np.select([out["rating"] <= 2, out["rating"] >= 4], [0, 2], default=1)
     return add_features_pd(out), pd.DataFrame(steps, columns=["Step", "Rows"])
+
+
+@st.cache_data(show_spinner="[Pandas] Preparing diverse sample reviews...", max_entries=1)
+def sample_pool_pd(source_key, _data_pd):
+    keep = ["full_review_text", "rating", "sentiment", "word_count", "caps_ratio", "exclamation_count", "hype_word_count"]
+    if "is_fake" in _data_pd.columns:
+        keep.append("is_fake")
+    return build_diverse_sample_pool(_data_pd[keep], per_bucket=80)
 
 
 def sample_groups_pd(df, max_rows):
@@ -709,7 +739,6 @@ def clean_reviews_spark(source_key, _sdf):
     else:
         cleaned = cleaned.withColumn("group", F.concat(F.lit("row_"), F.col("_row_idx").cast("string")))
 
-    # Stylistic features in Spark SQL
     full = F.col("full_review_text")
     cleaned = (
         cleaned.withColumn("char_length", F.length(full))
@@ -723,7 +752,6 @@ def clean_reviews_spark(source_key, _sdf):
     )
     cleaned = cleaned.filter(F.col("word_count") >= 2)
 
-    # Light + TF-IDF text cleaning using native Spark regex
     t = F.regexp_replace(full, r"<[^>]+>", " ")
     t = F.regexp_replace(t, r"(?U)http\S+|www\.\S+", " ")
     t = strip_sp(F.regexp_replace(t, r"(?U)\s+", " "))
@@ -733,7 +761,6 @@ def clean_reviews_spark(source_key, _sdf):
     d = strip_sp(F.regexp_replace(d, r"(?U)\s+", " "))
     cleaned = cleaned.withColumn("text_tfidf", d).filter(F.col("text_tfidf") != "")
 
-    # Rating & 3-class sentiment
     cleaned = cleaned.withColumn("rating", F.col(cols["rating"]).cast("double"))
     cleaned = cleaned.dropna(subset=["rating"]).filter(F.col("rating").between(1, 5))
     r = F.col("rating")
@@ -741,7 +768,6 @@ def clean_reviews_spark(source_key, _sdf):
         "sentiment", F.when(r <= 2, 0).when(r == 3, 1).when(r >= 4, 2).otherwise(-1)
     ).filter(F.col("sentiment") != -1)
 
-    # Fake label standardization & window conflict removal
     has_fake = False
     if cols["fake"]:
         fake_ones = ["cg", "fake", "spam", "1", "1.0", "true", "yes"]
@@ -759,7 +785,6 @@ def clean_reviews_spark(source_key, _sdf):
 
     cleaned = cleaned.dropDuplicates(["text_tfidf"])
 
-    # Advanced Spark features
     raw = F.coalesce(F.col("full_review_text"), F.lit(""))
     words = F.regexp_extract_all(raw, F.lit(r"(?U)\b[\w']+\b"), 0)
     lower_words = F.transform(words, lambda w: F.lower(w))
@@ -785,6 +810,27 @@ def clean_reviews_spark(source_key, _sdf):
     final_count = cleaned.count()
     steps.append(("Cleaned, conflict-free & deduplicated", final_count))
     return cleaned, pd.DataFrame(steps, columns=["Step", "Rows"])
+
+
+@st.cache_data(show_spinner="[PySpark] Preparing diverse sample reviews...", max_entries=1)
+def sample_pool_spark(source_key, _data_sdf):
+    keep = ["full_review_text", "rating", "sentiment", "word_count", "caps_ratio", "exclamation_count", "hype_word_count"]
+    has_fake = "is_fake" in _data_sdf.columns
+    if has_fake:
+        keep.append("is_fake")
+        part_cols = ["sentiment", "is_fake"]
+    else:
+        part_cols = ["sentiment"]
+
+    w = Window.partitionBy(*part_cols).orderBy(F.hash(F.lit(RANDOM_STATE), F.col("full_review_text")))
+    diverse_pd = (
+        _data_sdf.select(*keep)
+        .withColumn("_rn", F.row_number().over(w))
+        .filter(F.col("_rn") <= 80)
+        .drop("_rn")
+        .toPandas()
+    )
+    return build_diverse_sample_pool(diverse_pd, per_bucket=80)
 
 
 def sample_groups_spark(sdf, max_rows):
@@ -1296,7 +1342,9 @@ def main():
             st.error("Need at least 200 clean reviews covering negative, neutral and positive ratings.")
             return
 
-    tabs = st.tabs(["Overview", "Cleaning", "Features", "Sentiment", "Fake-review risk", "Try a review"])
+    tabs = st.tabs(
+        ["Overview", "Sample reviews", "Cleaning", "Features", "Sentiment", "Fake-review risk", "Try a review"]
+    )
 
     with tabs[0]:
         if engine == "pandas":
@@ -1306,7 +1354,6 @@ def main():
             fake_counts = (
                 data_pd["is_fake"].map(dict(enumerate(FAKE_NAMES))).value_counts() if "is_fake" in data_pd else None
             )
-            sample_raw = raw_pd.head(20)
         else:
             missing, duplicates, length_stats, words, numeric, text_summary = profile_spark(key, raw_sdf)
             rating_counts = data_sdf.groupBy("rating").count().toPandas().set_index("rating")["count"].sort_index()
@@ -1319,7 +1366,6 @@ def main():
                 fake_counts = fk_pd.set_index("label")["count"]
             else:
                 fake_counts = None
-            sample_raw = raw_sdf.limit(20).toPandas()
 
         a, b, c, d = st.columns(4)
         a.metric("Rows (loaded)", f"{raw_rows:,}")
@@ -1346,10 +1392,63 @@ def main():
         st.dataframe(numeric)
         st.subheader("Text and category summary")
         st.dataframe(text_summary)
-        st.subheader("Sample rows")
-        st.dataframe(sample_raw)
 
     with tabs[1]:
+        st.subheader(f"Balanced Sample Reviews ({engine_choice})")
+        st.caption(
+            "Stratified sample across Positive, Neutral, and Negative reviews (and Real vs. Fake labels) "
+            "so both good and bad examples are represented."
+        )
+        samples_df = sample_pool_pd(key, data_pd) if engine == "pandas" else sample_pool_spark(key, data_sdf)
+
+        has_auth = "Authenticity" in samples_df.columns
+        if has_auth:
+            f1, f2, f3, f4 = st.columns([2, 2, 2, 2])
+            sel_sent = f1.multiselect("Sentiment category", SENTIMENT_NAMES, default=SENTIMENT_NAMES)
+            sel_auth = f2.multiselect("Authenticity category", FAKE_NAMES, default=FAKE_NAMES)
+            avail_ratings = sorted(samples_df["rating"].dropna().astype(int).unique().tolist())
+            sel_ratings = f3.multiselect("Star rating", avail_ratings, default=avail_ratings)
+            n_show = f4.slider("Samples to display", 10, 100, 30, 5)
+        else:
+            f1, f2, f3 = st.columns([2, 2, 2])
+            sel_sent = f1.multiselect("Sentiment category", SENTIMENT_NAMES, default=SENTIMENT_NAMES)
+            sel_auth = None
+            avail_ratings = sorted(samples_df["rating"].dropna().astype(int).unique().tolist())
+            sel_ratings = f2.multiselect("Star rating", avail_ratings, default=avail_ratings)
+            n_show = f3.slider("Samples to display", 10, 100, 30, 5)
+
+        filtered = samples_df[
+            samples_df["Sentiment"].isin(sel_sent) & samples_df["rating"].astype(int).isin(sel_ratings)
+        ]
+        if has_auth and sel_auth is not None:
+            filtered = filtered[filtered["Authenticity"].isin(sel_auth)]
+
+        if filtered.empty:
+            st.warning("No sample reviews match the selected category filters.")
+        else:
+            shown = filtered.head(n_show).copy()
+            shown["rating"] = shown["rating"].astype(int)
+            shown["caps_ratio"] = shown["caps_ratio"].round(3)
+            display_cols = ["Sentiment"] + (["Authenticity"] if has_auth else []) + [
+                "rating",
+                "full_review_text",
+                "word_count",
+                "exclamation_count",
+                "caps_ratio",
+                "hype_word_count",
+            ]
+            rename_map = {
+                "rating": "Rating",
+                "full_review_text": "Review Text",
+                "word_count": "Words",
+                "exclamation_count": "Exclamations (!)",
+                "caps_ratio": "Caps Ratio",
+                "hype_word_count": "Hype Words",
+            }
+            st.caption(f"Showing {len(shown)} of {len(filtered)} matching balanced samples.")
+            st.dataframe(shown[display_cols].rename(columns=rename_map), use_container_width=True, hide_index=True)
+
+    with tabs[2]:
         st.subheader(f"Rows left after each cleaning step ({engine_choice})")
         st.dataframe(steps, hide_index=True)
         if engine == "pandas":
@@ -1357,7 +1456,7 @@ def main():
         else:
             st.dataframe(data_sdf.select("full_review_text", "text_tfidf", "rating").limit(20).toPandas())
 
-    with tabs[2]:
+    with tabs[3]:
         if engine == "pandas":
             mi, corr, pairs, selected = feature_analysis_pd(key, data_pd)
         else:
@@ -1378,7 +1477,7 @@ def main():
 
     signature = (engine, key, max_rows, folds)
 
-    with tabs[3]:
+    with tabs[4]:
         st.write(
             f"**Engine:** {engine_choice} — Three classes from star rating: Logistic Regression vs Naive Bayes, "
             "with reviewer-grouped cross-validation and a 20% holdout."
@@ -1417,7 +1516,7 @@ def main():
                 show_figure(confusion_figure(y, pred, SENTIMENT_NAMES))
             right.dataframe(report_frame(y, pred, SENTIMENT_NAMES))
 
-    with tabs[4]:
+    with tabs[5]:
         has_fake_col = (
             ("is_fake" in data_pd and data_pd["is_fake"].nunique() >= 2)
             if engine == "pandas"
@@ -1467,7 +1566,7 @@ def main():
                     show_figure(confusion_figure(result["y"], result["pred"], FAKE_NAMES))
                 right.dataframe(report_frame(result["y"], result["pred"], FAKE_NAMES))
 
-    with tabs[5]:
+    with tabs[6]:
         sentiment = st.session_state.get("sentiment")
         fake = st.session_state.get("fake")
         sentiment = sentiment if sentiment and sentiment["signature"] == signature else None
