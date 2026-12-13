@@ -72,7 +72,7 @@ except Exception as exc:
 HOLDOUT_SEED = 100
 RANDOM_STATE = 42
 MAX_F1_DROP = 0.01
-MAX_CLOUD_ROWS = 25000
+MAX_CLOUD_ROWS = 100000
 TREE_TEXT_FEATURES = 1000
 
 BASE_FEATURES = ["word_count", "char_length", "exclamation_count", "caps_ratio", "question_count"]
